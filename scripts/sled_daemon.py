@@ -129,6 +129,56 @@ class FPPPlayer:
             return ""
         return status.get("current_playlist", {}).get("playlist", "")
 
+    def _schedule(self) -> Optional[dict]:
+        """GET FPP's scheduler state (entries + resolved upcoming items)."""
+        try:
+            with urllib.request.urlopen(f"{self._API}/api/fppd/schedule", timeout=3) as r:
+                return (json.loads(r.read()) or {}).get("schedule")
+        except Exception as exc:
+            log.debug("[FPP] schedule check failed: %s", exc)
+            return None
+
+    def _idle_schedule(self, name: str) -> tuple:
+        """Where the idle playlist stands in FPP's schedule right now.
+
+        Returns (state, repeat_arg):
+          "unscheduled" — the scheduler is off, or no enabled entry plays this
+                          playlist: the plugin owns idle and keeps it running.
+          "active"      — a scheduled window for it covers now.  repeat_arg is
+                          that item's repeat flag ("true"/"false").
+          "inactive"    — it is scheduled, but not for now.
+          "unknown"     — the schedule could not be read.
+
+        Uses the scheduler's resolved "items" (absolute start/end epochs), so
+        sunrise/sunset offsets, day masks and date ranges are FPP's own
+        answer, not re-implemented here.  The item for a scheduled playlist
+        that is already playing is included by FPP as well.
+        """
+        sched = self._schedule()
+        if sched is None:
+            return "unknown", None
+        if not sched.get("enabled", 1):
+            return "unscheduled", None
+        if not any(e.get("enabled") and e.get("playlist") == name
+                   for e in (sched.get("entries") or [])):
+            return "unscheduled", None
+        now = time.time()
+        for item in (sched.get("items") or []):
+            args = item.get("args") or []
+            if item.get("command") != "Start Playlist" or not args or args[0] != name:
+                continue
+            try:
+                start, end = float(item.get("startTime", 0)), float(item.get("endTime", 0))
+            except (TypeError, ValueError):
+                continue
+            if start <= now < end:
+                return "active", (args[1] if len(args) > 1 else None)
+        return "inactive", None
+
+    # After an event, how long FPP's own scheduler gets to resume a scheduled
+    # idle playlist before the daemon decides what to do.
+    _IDLE_RESUME_SETTLE_S = 3.0
+
     def start_playlist(self, name: str, repeat: bool = False) -> None:
         """Start a named FPP playlist (non-blocking).
         Pass repeat=True for the idle loop so it runs continuously.
@@ -144,19 +194,75 @@ class FPPPlayer:
         9.x does after ~5 s of playback — the match fails and we fall through
         to the restart, so idle still recovers on those versions.  This is why
         the check is intentionally strict rather than "skip whenever playing".
+
+        If the idle playlist is in FPP's schedule, the schedule owns it and the
+        daemon never starts it by hand (see _resume_scheduled_idle).
         """
         if not name:
             return
         if repeat:
-            status = self._status()
-            if status and status.get("status_name") == "playing":
-                current = status.get("current_playlist") or {}
-                if current.get("playlist") == name:
-                    log.info("[FPP] idle playlist already playing: %s — "
-                             "skipping restart", name)
-                    return
+            if self._is_playing(name):
+                log.info("[FPP] idle playlist already playing: %s — "
+                         "skipping restart", name)
+                return
+            if self._resume_scheduled_idle(name):
+                return
         log.info("[FPP] start playlist: %s (repeat=%s)", name, repeat)
         self._cmd("Start Playlist", [name, "true" if repeat else "false"])
+
+    def _is_playing(self, name: str) -> bool:
+        status = self._status()
+        if status and status.get("status_name") == "playing":
+            current = status.get("current_playlist") or {}
+            return current.get("playlist") == name
+        return False
+
+    def _resume_scheduled_idle(self, name: str) -> bool:
+        """Resume idle the schedule's way.  Returns False when idle is not
+        schedule-managed (or the schedule can't be read), leaving the caller
+        to restart it unconditionally as before.
+
+        Starting idle by hand made it a *manual* playlist.  FPP's scheduler
+        only ends playlists it started itself, so a hand-started idle ran past
+        the entry's end time all night, and one started after a daytime letter
+        ran until something stopped it.  So for a scheduled idle:
+          - inside its window, FPP resumes it itself once the event ends; give
+            it a moment.  If it hasn't, Start Playlist on an idle player for
+            the playlist the schedule wants is handed to the scheduler by
+            fppd, so it stays scheduled and still stops at the end time.
+          - outside its window, leave the player idle.
+          - if anything else started meanwhile, leave it alone.
+        """
+        state, _ = self._idle_schedule(name)
+        if state not in ("active", "inactive"):
+            return False
+
+        deadline = time.monotonic() + self._IDLE_RESUME_SETTLE_S
+        while True:
+            status = self._status()
+            if status and status.get("status_name") != "idle":
+                current = (status.get("current_playlist") or {}).get("playlist", "")
+                if current == name:
+                    log.info("[FPP] idle playlist resumed by FPP's scheduler: %s", name)
+                else:
+                    log.info("[FPP] player busy (%s %s) — not resuming idle %s",
+                             status.get("status_name"), current or "?", name)
+                return True
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+
+        state, sched_repeat = self._idle_schedule(name)
+        if state == "inactive":
+            log.info("[FPP] idle playlist %s is outside its scheduled window — "
+                     "leaving player idle", name)
+            return True
+        if state == "active":
+            log.info("[FPP] start playlist: %s (inside its scheduled window; "
+                     "FPP's scheduler takes it)", name)
+            self._cmd("Start Playlist", [name, sched_repeat or "true"])
+            return True
+        return False
 
     def stop(self) -> None:
         """Stop FPP playback immediately."""
@@ -814,6 +920,7 @@ def main() -> None:
                 # command if FPP already auto-resumed this same playlist (see
                 # its docstring) — on FPP 9.x, where current_playlist reports
                 # empty, the guard falls through and idle restarts as before.
+                # A scheduled idle is only resumed inside its window.
                 fpp.start_playlist(pl_idle, repeat=True)
                 continue
 
